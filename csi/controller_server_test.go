@@ -3,13 +3,19 @@ package csi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -1157,5 +1163,518 @@ func TestVolumeStatePollInterval(t *testing.T) {
 	}
 	if fmt.Sprint(checks) != fmt.Sprint(expected) {
 		t.Errorf("checks at %v, expected %v", checks, expected)
+	}
+}
+
+func TestModifiableVolumeParamTablesInSync(t *testing.T) {
+	for key, isImmutable := range modifiableVolumeParams {
+		if isImmutable {
+			assert.NotContains(t, modifiableVolumeParamGetters, key, "immutable key %s has a getter", key)
+			assert.NotContains(t, modifiableVolumeParamActions, key, "immutable key %s has an action", key)
+			continue
+		}
+		assert.Contains(t, modifiableVolumeParamGetters, key, "mutable key %s has no getter", key)
+		assert.Contains(t, modifiableVolumeParamActions, key, "mutable key %s has no action", key)
+	}
+	for key := range modifiableVolumeParamGetters {
+		assert.Contains(t, modifiableVolumeParams, key, "getter for unknown key %s", key)
+	}
+	for key := range modifiableVolumeParamActions {
+		assert.Contains(t, modifiableVolumeParams, key, "action for unknown key %s", key)
+	}
+}
+
+func TestModifiableVolumeParamGettersMatchParser(t *testing.T) {
+	samples := map[string]string{
+		"numberOfReplicas":            "2",
+		"dataLocality":                string(longhorn.DataLocalityBestEffort),
+		"replicaAutoBalance":          string(longhorn.ReplicaAutoBalanceLeastEffort),
+		"replicaSoftAntiAffinity":     string(longhorn.ReplicaSoftAntiAffinityEnabled),
+		"replicaZoneSoftAntiAffinity": string(longhorn.ReplicaZoneSoftAntiAffinityEnabled),
+		"replicaDiskSoftAntiAffinity": string(longhorn.ReplicaDiskSoftAntiAffinityEnabled),
+		"unmapMarkSnapChainRemoved":   string(longhorn.UnmapMarkSnapChainRemovedEnabled),
+		"freezeFilesystemForSnapshot": string(longhorn.FreezeFilesystemForSnapshotEnabled),
+		"backupTargetName":            "default",
+		"ublkQueueDepth":              "64",
+		"ublkNumberOfQueue":           "2",
+	}
+
+	for key, get := range modifiableVolumeParamGetters {
+		t.Run(key, func(t *testing.T) {
+			raw, ok := samples[key]
+			require.True(t, ok, "add a sample value for %s", key)
+
+			parsed, err := getVolumeOptions("test-vol", map[string]string{key: raw})
+			require.NoError(t, err)
+			assert.Equal(t, raw, get(parsed))
+		})
+	}
+}
+
+func TestValidateVolumeModification(t *testing.T) {
+	v1Volume := func(replicas int64, locality string) *longhornclient.Volume {
+		return &longhornclient.Volume{
+			NumberOfReplicas: replicas,
+			DataLocality:     locality,
+			DataEngine:       string(longhorn.DataEngineTypeV1),
+		}
+	}
+	v2UblkVolume := &longhornclient.Volume{
+		NumberOfReplicas: 3,
+		DataEngine:       string(longhorn.DataEngineTypeV2),
+		Frontend:         string(longhorn.VolumeFrontendUblk),
+	}
+	strictLocal := string(longhorn.DataLocalityStrictLocal)
+	bestEffort := string(longhorn.DataLocalityBestEffort)
+
+	tests := map[string]struct {
+		volume  *longhornclient.Volume
+		parsed  *longhornclient.Volume
+		changed map[string]string
+		wantErr bool
+	}{
+		"replica count change only": {
+			volume:  v1Volume(3, bestEffort),
+			parsed:  &longhornclient.Volume{NumberOfReplicas: 2},
+			changed: map[string]string{"numberOfReplicas": "2"},
+		},
+		"strict-local with 1 replica": {
+			volume:  v1Volume(3, bestEffort),
+			parsed:  &longhornclient.Volume{NumberOfReplicas: 1, DataLocality: strictLocal},
+			changed: map[string]string{"numberOfReplicas": "1", "dataLocality": strictLocal},
+		},
+		"strict-local while volume keeps 3 replicas": {
+			volume:  v1Volume(3, bestEffort),
+			parsed:  &longhornclient.Volume{DataLocality: strictLocal},
+			changed: map[string]string{"dataLocality": strictLocal},
+			wantErr: true,
+		},
+		"more replicas on a strict-local volume": {
+			volume:  v1Volume(1, strictLocal),
+			parsed:  &longhornclient.Volume{NumberOfReplicas: 3},
+			changed: map[string]string{"numberOfReplicas": "3"},
+			wantErr: true,
+		},
+		"leave strict-local and add replicas": {
+			volume:  v1Volume(1, strictLocal),
+			parsed:  &longhornclient.Volume{NumberOfReplicas: 3, DataLocality: bestEffort},
+			changed: map[string]string{"numberOfReplicas": "3", "dataLocality": bestEffort},
+		},
+		"ublk on v2 ublk volume": {
+			volume:  v2UblkVolume,
+			parsed:  &longhornclient.Volume{UblkQueueDepth: 64, UblkNumberOfQueue: 2},
+			changed: map[string]string{"ublkQueueDepth": "64", "ublkNumberOfQueue": "2"},
+		},
+		"ublk on v1 volume": {
+			volume:  v1Volume(3, bestEffort),
+			parsed:  &longhornclient.Volume{UblkQueueDepth: 64},
+			changed: map[string]string{"ublkQueueDepth": "64"},
+			wantErr: true,
+		},
+		"ublk queue depth too small": {
+			volume:  v2UblkVolume,
+			parsed:  &longhornclient.Volume{UblkQueueDepth: 16},
+			changed: map[string]string{"ublkQueueDepth": "16"},
+			wantErr: true,
+		},
+		"ublk queue depth 0 means unspecified": {
+			volume:  v2UblkVolume,
+			parsed:  &longhornclient.Volume{UblkQueueDepth: 0},
+			changed: map[string]string{"ublkQueueDepth": "0"},
+		},
+		"ublk number of queues negative": {
+			volume:  v2UblkVolume,
+			parsed:  &longhornclient.Volume{UblkNumberOfQueue: -1},
+			changed: map[string]string{"ublkNumberOfQueue": "-1"},
+			wantErr: true,
+		},
+		"unmap enabled on v1 volume": {
+			volume:  v1Volume(3, bestEffort),
+			parsed:  &longhornclient.Volume{UnmapMarkSnapChainRemoved: string(longhorn.UnmapMarkSnapChainRemovedEnabled)},
+			changed: map[string]string{"unmapMarkSnapChainRemoved": string(longhorn.UnmapMarkSnapChainRemovedEnabled)},
+		},
+		"unmap enabled on v2 volume": {
+			volume:  v2UblkVolume,
+			parsed:  &longhornclient.Volume{UnmapMarkSnapChainRemoved: string(longhorn.UnmapMarkSnapChainRemovedEnabled)},
+			changed: map[string]string{"unmapMarkSnapChainRemoved": string(longhorn.UnmapMarkSnapChainRemovedEnabled)},
+			wantErr: true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := validateVolumeModification(tc.volume, tc.parsed, tc.changed)
+			if tc.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestVolumeModificationOrder(t *testing.T) {
+	strictLocal := string(longhorn.DataLocalityStrictLocal)
+	bestEffort := string(longhorn.DataLocalityBestEffort)
+
+	tests := map[string]struct {
+		currentLocality string
+		changed         map[string]string
+		want            []string
+	}{
+		"single key": {
+			currentLocality: bestEffort,
+			changed:         map[string]string{"numberOfReplicas": "2"},
+			want:            []string{"numberOfReplicas"},
+		},
+		"unrelated keys are sorted": {
+			currentLocality: bestEffort,
+			changed: map[string]string{
+				"replicaSoftAntiAffinity": "enabled",
+				"backupTargetName":        "default",
+				"dataLocality":            "disabled",
+			},
+			want: []string{"backupTargetName", "dataLocality", "replicaSoftAntiAffinity"},
+		},
+		"locality and replicas without strict-local keep sorted order": {
+			currentLocality: bestEffort,
+			changed:         map[string]string{"numberOfReplicas": "2", "dataLocality": "disabled"},
+			want:            []string{"dataLocality", "numberOfReplicas"},
+		},
+		"switch to strict-local lowers replicas first": {
+			currentLocality: bestEffort,
+			changed: map[string]string{
+				"numberOfReplicas":        "1",
+				"dataLocality":            strictLocal,
+				"replicaSoftAntiAffinity": "enabled",
+			},
+			want: []string{"numberOfReplicas", "dataLocality", "replicaSoftAntiAffinity"},
+		},
+		"leave strict-local changes locality first": {
+			currentLocality: strictLocal,
+			changed: map[string]string{
+				"numberOfReplicas": "3",
+				"dataLocality":     bestEffort,
+				"backupTargetName": "default",
+			},
+			want: []string{"dataLocality", "backupTargetName", "numberOfReplicas"},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			volume := &longhornclient.Volume{DataLocality: tc.currentLocality}
+			assert.Equal(t, tc.want, volumeModificationOrder(volume, tc.changed))
+		})
+	}
+}
+
+func TestControllerModifyVolumeRejectsBadRequests(t *testing.T) {
+	tests := map[string]struct {
+		req      *csi.ControllerModifyVolumeRequest
+		wantCode codes.Code
+	}{
+		"missing volume id": {
+			req:      &csi.ControllerModifyVolumeRequest{MutableParameters: map[string]string{"numberOfReplicas": "2"}},
+			wantCode: codes.InvalidArgument,
+		},
+		"no mutable parameters": {
+			req:      &csi.ControllerModifyVolumeRequest{VolumeId: "test-vol"},
+			wantCode: codes.InvalidArgument,
+		},
+		"unknown parameter": {
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "test-vol",
+				MutableParameters: map[string]string{"noSuchParameter": "x"},
+			},
+			wantCode: codes.InvalidArgument,
+		},
+		"immutable parameter": {
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "test-vol",
+				MutableParameters: map[string]string{"dataEngine": "v2"},
+			},
+			wantCode: codes.InvalidArgument,
+		},
+		"invalid value": {
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "test-vol",
+				MutableParameters: map[string]string{"numberOfReplicas": "abc"},
+			},
+			wantCode: codes.InvalidArgument,
+		},
+		"invalid enum value": {
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "test-vol",
+				MutableParameters: map[string]string{"dataLocality": "somewhere"},
+			},
+			wantCode: codes.InvalidArgument,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cs := newTestControllerServer(t)
+			_, err := cs.ControllerModifyVolume(context.Background(), tc.req)
+			require.Error(t, err)
+			assert.Equal(t, tc.wantCode, status.Code(err), err.Error())
+		})
+	}
+}
+
+// fakeLonghornAPI serves the parts of the Longhorn REST API that
+// ControllerModifyVolume uses: the schema listing, GET of one volume and POST
+// of volume actions. It records every action call.
+type fakeLonghornAPI struct {
+	mu         sync.Mutex
+	volume     *longhornclient.Volume // nil: GET returns 404
+	actions    []string               // actions the volume offers
+	getFails   bool                   // GET returns 500
+	failAction string                 // this action returns 500
+	calls      []fakeActionCall
+}
+
+type fakeActionCall struct {
+	action string
+	input  map[string]any
+}
+
+func newFakeLonghornAPI(t *testing.T, api *fakeLonghornAPI) *longhornclient.RancherClient {
+	t.Helper()
+
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+
+		base := server.URL + "/v1"
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.URL.Path == "/v1":
+			w.Header().Set("X-API-Schemas", base)
+			_ = json.NewEncoder(w).Encode(longhornclient.Schemas{Data: []longhornclient.Schema{{
+				Resource: longhornclient.Resource{
+					Id:    longhornclient.VOLUME_TYPE,
+					Type:  "schema",
+					Links: map[string]string{longhornclient.COLLECTION: base + "/volumes"},
+				},
+				ResourceMethods: []string{http.MethodGet},
+			}}})
+			return
+
+		case strings.HasPrefix(r.URL.Path, "/v1/volumes/"):
+			name := strings.TrimPrefix(r.URL.Path, "/v1/volumes/")
+			if r.Method == http.MethodPost {
+				action := r.URL.Query().Get("action")
+				input := map[string]any{}
+				_ = json.NewDecoder(r.Body).Decode(&input)
+				api.calls = append(api.calls, fakeActionCall{action: action, input: input})
+				if action == api.failAction {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"message":"injected failure"}`))
+					return
+				}
+			} else if api.getFails {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"message":"injected failure"}`))
+				return
+			}
+			if api.volume == nil || api.volume.Name != name {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			v := *api.volume
+			v.Resource = longhornclient.Resource{
+				Id:      name,
+				Type:    longhornclient.VOLUME_TYPE,
+				Links:   map[string]string{"self": base + "/volumes/" + name},
+				Actions: map[string]string{},
+			}
+			for _, a := range api.actions {
+				v.Actions[a] = base + "/volumes/" + name + "?action=" + a
+			}
+			_ = json.NewEncoder(w).Encode(v)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := longhornclient.NewRancherClient(&longhornclient.ClientOpts{Url: server.URL})
+	require.NoError(t, err)
+	return client
+}
+
+func (api *fakeLonghornAPI) actionNames() []string {
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	names := []string{}
+	for _, c := range api.calls {
+		names = append(names, c.action)
+	}
+	return names
+}
+
+func TestControllerModifyVolume(t *testing.T) {
+	const volumeName = "test-vol"
+	attachedActions := []string{"updateReplicaCount", "updateDataLocality", "updateReplicaSoftAntiAffinity"}
+	detachedActions := []string{"updateDataLocality", "updateReplicaSoftAntiAffinity", "updateUblkQueueDepth"}
+
+	volume := func(mutate func(v *longhornclient.Volume)) *longhornclient.Volume {
+		v := &longhornclient.Volume{
+			Name:                    volumeName,
+			State:                   string(longhorn.VolumeStateAttached),
+			NumberOfReplicas:        3,
+			DataLocality:            string(longhorn.DataLocalityDisabled),
+			DataEngine:              string(longhorn.DataEngineTypeV1),
+			ReplicaSoftAntiAffinity: string(longhorn.ReplicaSoftAntiAffinityDefault),
+		}
+		if mutate != nil {
+			mutate(v)
+		}
+		return v
+	}
+
+	tests := map[string]struct {
+		api         *fakeLonghornAPI
+		params      map[string]string
+		wantCode    codes.Code // codes.OK means success
+		wantActions []string
+		wantInputs  []map[string]any
+	}{
+		"volume not found": {
+			api:      &fakeLonghornAPI{},
+			params:   map[string]string{"numberOfReplicas": "2"},
+			wantCode: codes.NotFound,
+		},
+		"volume lookup fails": {
+			api:      &fakeLonghornAPI{volume: volume(nil), getFails: true},
+			params:   map[string]string{"numberOfReplicas": "2"},
+			wantCode: codes.Internal,
+		},
+		"volume creating": {
+			api: &fakeLonghornAPI{
+				volume:  volume(func(v *longhornclient.Volume) { v.State = string(longhorn.VolumeStateCreating) }),
+				actions: attachedActions,
+			},
+			params:   map[string]string{"numberOfReplicas": "2"},
+			wantCode: codes.FailedPrecondition,
+		},
+		"volume cloning": {
+			api: &fakeLonghornAPI{
+				volume:  volume(func(v *longhornclient.Volume) { v.CloneStatus.State = string(longhorn.VolumeCloneStateInitiated) }),
+				actions: attachedActions,
+			},
+			params:   map[string]string{"numberOfReplicas": "2"},
+			wantCode: codes.FailedPrecondition,
+		},
+		"DR volume": {
+			api: &fakeLonghornAPI{
+				volume:  volume(func(v *longhornclient.Volume) { v.Standby = true }),
+				actions: attachedActions,
+			},
+			params:   map[string]string{"numberOfReplicas": "2"},
+			wantCode: codes.FailedPrecondition,
+		},
+		"volume restoring": {
+			api: &fakeLonghornAPI{
+				volume:  volume(func(v *longhornclient.Volume) { v.RestoreRequired = true }),
+				actions: attachedActions,
+			},
+			params:   map[string]string{"numberOfReplicas": "2"},
+			wantCode: codes.FailedPrecondition,
+		},
+		"nothing changed": {
+			api:      &fakeLonghornAPI{volume: volume(nil), actions: attachedActions},
+			params:   map[string]string{"numberOfReplicas": "3", "dataLocality": string(longhorn.DataLocalityDisabled)},
+			wantCode: codes.OK,
+		},
+		"change replica count": {
+			api:         &fakeLonghornAPI{volume: volume(nil), actions: attachedActions},
+			params:      map[string]string{"numberOfReplicas": "2"},
+			wantCode:    codes.OK,
+			wantActions: []string{"updateReplicaCount"},
+			wantInputs:  []map[string]any{{"replicaCount": float64(2)}},
+		},
+		"only changed values are sent": {
+			api: &fakeLonghornAPI{volume: volume(nil), actions: attachedActions},
+			params: map[string]string{
+				"numberOfReplicas": "3",
+				"dataLocality":     string(longhorn.DataLocalityBestEffort),
+			},
+			wantCode:    codes.OK,
+			wantActions: []string{"updateDataLocality"},
+			wantInputs:  []map[string]any{{"dataLocality": string(longhorn.DataLocalityBestEffort)}},
+		},
+		"switch to strict-local lowers replicas first": {
+			api: &fakeLonghornAPI{volume: volume(nil), actions: attachedActions},
+			params: map[string]string{
+				"numberOfReplicas": "1",
+				"dataLocality":     string(longhorn.DataLocalityStrictLocal),
+			},
+			wantCode:    codes.OK,
+			wantActions: []string{"updateReplicaCount", "updateDataLocality"},
+		},
+		"strict-local with 3 replicas is rejected": {
+			api:      &fakeLonghornAPI{volume: volume(nil), actions: attachedActions},
+			params:   map[string]string{"dataLocality": string(longhorn.DataLocalityStrictLocal)},
+			wantCode: codes.InvalidArgument,
+		},
+		"replica count on detached volume waits": {
+			api: &fakeLonghornAPI{
+				volume:  volume(func(v *longhornclient.Volume) { v.State = string(longhorn.VolumeStateDetached) }),
+				actions: detachedActions,
+			},
+			params:   map[string]string{"numberOfReplicas": "2"},
+			wantCode: codes.FailedPrecondition,
+		},
+		"nothing is applied if one action is unavailable": {
+			api: &fakeLonghornAPI{
+				volume:  volume(func(v *longhornclient.Volume) { v.State = string(longhorn.VolumeStateDetached) }),
+				actions: detachedActions,
+			},
+			params: map[string]string{
+				"numberOfReplicas": "2",
+				"dataLocality":     string(longhorn.DataLocalityBestEffort),
+			},
+			wantCode: codes.FailedPrecondition,
+		},
+		"action failure stops the apply": {
+			api: &fakeLonghornAPI{volume: volume(nil), actions: attachedActions, failAction: "updateDataLocality"},
+			params: map[string]string{
+				"numberOfReplicas":        "2",
+				"dataLocality":            string(longhorn.DataLocalityBestEffort),
+				"replicaSoftAntiAffinity": string(longhorn.ReplicaSoftAntiAffinityEnabled),
+			},
+			wantCode:    codes.Internal,
+			wantActions: []string{"updateDataLocality"},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cs := newTestControllerServer(t)
+			cs.apiClient = newFakeLonghornAPI(t, tc.api)
+
+			_, err := cs.ControllerModifyVolume(context.Background(), &csi.ControllerModifyVolumeRequest{
+				VolumeId:          volumeName,
+				MutableParameters: tc.params,
+			})
+			assert.Equal(t, tc.wantCode, status.Code(err), "error: %v", err)
+
+			wantActions := tc.wantActions
+			if wantActions == nil {
+				wantActions = []string{}
+			}
+			assert.Equal(t, wantActions, tc.api.actionNames())
+			// The client also sends the input's empty links/actions, so only
+			// compare the fields the test cares about.
+			for i, want := range tc.wantInputs {
+				for field, value := range want {
+					assert.Equal(t, value, tc.api.calls[i].input[field], "call %d field %s", i, field)
+				}
+			}
+		})
 	}
 }

@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -97,6 +99,7 @@ func NewControllerServer(apiClient *longhornclient.RancherClient, nodeID string)
 				csi.ControllerServiceCapability_RPC_CLONE_VOLUME,
 				csi.ControllerServiceCapability_RPC_GET_CAPACITY,
 				csi.ControllerServiceCapability_RPC_SINGLE_NODE_MULTI_WRITER,
+				csi.ControllerServiceCapability_RPC_MODIFY_VOLUME,
 			}),
 		accessModes: getVolumeCapabilityAccessModes(
 			[]csi.VolumeCapability_AccessMode_Mode{
@@ -1743,10 +1746,263 @@ func (cs *ControllerServer) waitForSnapshotToBeReady(snapshotName, volumeName st
 	}
 }
 
+var modifiableVolumeParams = map[string]bool{
+	// immutable
+	"dataEngine":             true,
+	"encrypted":              true,
+	"migratable":             true,
+	"share":                  true,
+	"fromBackup":             true,
+	"dataSource":             true,
+	"backingImage":           true,
+	"frontend":               true,
+	"disableRevisionCounter": true,
+	// mutable
+	"numberOfReplicas":            false,
+	"dataLocality":                false,
+	"replicaAutoBalance":          false,
+	"replicaSoftAntiAffinity":     false,
+	"replicaZoneSoftAntiAffinity": false,
+	"replicaDiskSoftAntiAffinity": false,
+	"unmapMarkSnapChainRemoved":   false,
+	"freezeFilesystemForSnapshot": false,
+	"backupTargetName":            false,
+	"ublkQueueDepth":              false,
+	"ublkNumberOfQueue":           false,
+}
+
+// modifiableVolumeParamGetters returns a modifiable parameter's value on a volume
+// as a string, so the requested value (parsed by getVolumeOptions) and the
+// current value can be compared.
+var modifiableVolumeParamGetters = map[string]func(v *longhornclient.Volume) string{
+	"numberOfReplicas":            func(v *longhornclient.Volume) string { return strconv.FormatInt(v.NumberOfReplicas, 10) },
+	"dataLocality":                func(v *longhornclient.Volume) string { return v.DataLocality },
+	"replicaAutoBalance":          func(v *longhornclient.Volume) string { return v.ReplicaAutoBalance },
+	"replicaSoftAntiAffinity":     func(v *longhornclient.Volume) string { return v.ReplicaSoftAntiAffinity },
+	"replicaZoneSoftAntiAffinity": func(v *longhornclient.Volume) string { return v.ReplicaZoneSoftAntiAffinity },
+	"replicaDiskSoftAntiAffinity": func(v *longhornclient.Volume) string { return v.ReplicaDiskSoftAntiAffinity },
+	"unmapMarkSnapChainRemoved":   func(v *longhornclient.Volume) string { return v.UnmapMarkSnapChainRemoved },
+	"freezeFilesystemForSnapshot": func(v *longhornclient.Volume) string { return v.FreezeFilesystemForSnapshot },
+	"backupTargetName":            func(v *longhornclient.Volume) string { return v.BackupTargetName },
+	"ublkQueueDepth":              func(v *longhornclient.Volume) string { return strconv.FormatInt(v.UblkQueueDepth, 10) },
+	"ublkNumberOfQueue":           func(v *longhornclient.Volume) string { return strconv.FormatInt(v.UblkNumberOfQueue, 10) },
+}
+
 func (cs *ControllerServer) ControllerModifyVolume(ctx context.Context, req *csi.ControllerModifyVolumeRequest) (*csi.ControllerModifyVolumeResponse, error) {
 	logCSIRequest(cs.log, "ControllerModifyVolume", req)
 
-	return nil, status.Error(codes.Unimplemented, "")
+	volumeID := req.GetVolumeId()
+	if len(volumeID) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "volume id missing in request")
+	}
+
+	mutParams := req.GetMutableParameters()
+	if len(mutParams) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "mutable parameters cannot be empty")
+	}
+
+	// Pass 1: check the request alone, before touching the volume.
+	for key := range mutParams {
+		isImmutable, ok := modifiableVolumeParams[key]
+		if !ok {
+			return nil, status.Errorf(codes.InvalidArgument, "unknown parameter: %s", key)
+		}
+		if isImmutable {
+			return nil, status.Errorf(codes.InvalidArgument, "parameter %s cannot be modified", key)
+		}
+	}
+
+	// only the fields for keys in mutParams are meaningful;
+	parsed, err := getVolumeOptions(volumeID, mutParams)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	volume, err := cs.apiClient.Volume.ById(volumeID)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to get volume %s: %v", volumeID, err)
+	}
+	if volume == nil {
+		return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
+	}
+
+	// volume is active
+	isNonIdleVolState := slices.Contains(
+		[]string{
+			string(longhorn.VolumeStateCreating),
+			string(longhorn.VolumeStateDeleting)},
+		volume.State)
+
+	// there is an active clone
+	isNonIdleCloneState := slices.Contains(
+		[]string{
+			string(longhorn.VolumeCloneStateInitiated),
+			string(longhorn.VolumeCloneStateCopyCompletedAwaitingHealthy)},
+		volume.CloneStatus.State)
+
+	// volume is being used for restore or DR
+	isDRVol := volume.Standby || volume.RestoreRequired
+
+	if isNonIdleVolState || isNonIdleCloneState || isDRVol {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"volume %s cannot be modified yet: state=%s, cloneState=%s, standby=%v, restoreRequired=%v",
+			volumeID, volume.State, volume.CloneStatus.State, volume.Standby, volume.RestoreRequired)
+	}
+
+	changed := map[string]string{}
+	for key := range mutParams {
+		get, ok := modifiableVolumeParamGetters[key]
+		if !ok {
+			return nil, status.Errorf(codes.Internal, "BUG: no getter for modifiable parameter %s", key)
+		}
+		if want := get(parsed); want != get(volume) {
+			changed[key] = want
+		}
+	}
+	if len(changed) == 0 {
+		return &csi.ControllerModifyVolumeResponse{}, nil
+	}
+
+	// Pass 2: each change is applied by a separate API call, so validate the
+	// combined result against the volume up front instead of failing halfway.
+	if err := validateVolumeModification(volume, parsed, changed); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid parameters for volume %s: %v", volumeID, err)
+	}
+
+	order := volumeModificationOrder(volume, changed)
+
+	// The API only offers each update action in some volume states (e.g.
+	// updateReplicaCount only while attached)
+	for _, key := range order {
+		a, ok := modifiableVolumeParamActions[key]
+		if !ok {
+			return nil, status.Errorf(codes.Internal, "BUG: no action for modifiable parameter %s", key)
+		}
+		if _, ok := volume.Actions[a.action]; !ok {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"cannot change %s of volume %s while it is %s", key, volumeID, volume.State)
+		}
+	}
+
+	for _, key := range order {
+		a := modifiableVolumeParamActions[key]
+		updated := &longhornclient.Volume{}
+		if err := cs.apiClient.Action(longhornclient.VOLUME_TYPE, a.action, &volume.Resource, a.input(parsed), updated); err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to update %s of volume %s: %v", key, volumeID, err)
+		}
+		volume = updated
+	}
+
+	// Don't wait for the changes (e.g. replica rebuilds) to converge.
+	return &csi.ControllerModifyVolumeResponse{}, nil
+}
+
+type volumeParamAction struct {
+	action string
+	input  func(parsed *longhornclient.Volume) any
+}
+
+// modifiableVolumeParamActions maps each mutable key in modifiableVolumeParams to
+// the volume API action that changes it on a live volume (see api/router.go).
+var modifiableVolumeParamActions = map[string]volumeParamAction{
+	"numberOfReplicas": {"updateReplicaCount", func(p *longhornclient.Volume) any {
+		return &longhornclient.UpdateReplicaCountInput{ReplicaCount: p.NumberOfReplicas}
+	}},
+	"dataLocality": {"updateDataLocality", func(p *longhornclient.Volume) any {
+		return &longhornclient.UpdateDataLocalityInput{DataLocality: p.DataLocality}
+	}},
+	"replicaAutoBalance": {"updateReplicaAutoBalance", func(p *longhornclient.Volume) any {
+		return &longhornclient.UpdateReplicaAutoBalanceInput{ReplicaAutoBalance: p.ReplicaAutoBalance}
+	}},
+	"replicaSoftAntiAffinity": {"updateReplicaSoftAntiAffinity", func(p *longhornclient.Volume) any {
+		return &longhornclient.UpdateReplicaSoftAntiAffinityInput{ReplicaSoftAntiAffinity: p.ReplicaSoftAntiAffinity}
+	}},
+	"replicaZoneSoftAntiAffinity": {"updateReplicaZoneSoftAntiAffinity", func(p *longhornclient.Volume) any {
+		return &longhornclient.UpdateReplicaZoneSoftAntiAffinityInput{ReplicaZoneSoftAntiAffinity: p.ReplicaZoneSoftAntiAffinity}
+	}},
+	"replicaDiskSoftAntiAffinity": {"updateReplicaDiskSoftAntiAffinity", func(p *longhornclient.Volume) any {
+		return &longhornclient.UpdateReplicaDiskSoftAntiAffinityInput{ReplicaDiskSoftAntiAffinity: p.ReplicaDiskSoftAntiAffinity}
+	}},
+	"unmapMarkSnapChainRemoved": {"updateUnmapMarkSnapChainRemoved", func(p *longhornclient.Volume) any {
+		return &longhornclient.UpdateUnmapMarkSnapChainRemovedInput{UnmapMarkSnapChainRemoved: p.UnmapMarkSnapChainRemoved}
+	}},
+	"freezeFilesystemForSnapshot": {"updateFreezeFilesystemForSnapshot", func(p *longhornclient.Volume) any {
+		return &longhornclient.UpdateFreezeFilesystemForSnapshotInput{FreezeFilesystemForSnapshot: p.FreezeFilesystemForSnapshot}
+	}},
+	"backupTargetName": {"updateBackupTargetName", func(p *longhornclient.Volume) any {
+		return &longhornclient.UpdateBackupTargetInput{BackupTargetName: p.BackupTargetName}
+	}},
+	"ublkQueueDepth": {"updateUblkQueueDepth", func(p *longhornclient.Volume) any {
+		return &longhornclient.UpdateUblkQueueDepthInput{UblkQueueDepth: p.UblkQueueDepth}
+	}},
+	"ublkNumberOfQueue": {"updateUblkNumberOfQueue", func(p *longhornclient.Volume) any {
+		return &longhornclient.UpdateUblkNumberOfQueueInput{UblkNumberOfQueue: p.UblkNumberOfQueue}
+	}},
+}
+
+// validateVolumeModification checks the volume as it would look after the
+// changes.
+func validateVolumeModification(volume, parsed *longhornclient.Volume, changed map[string]string) error {
+	numberOfReplicas := volume.NumberOfReplicas
+	if _, ok := changed["numberOfReplicas"]; ok {
+		numberOfReplicas = parsed.NumberOfReplicas
+	}
+	dataLocality := volume.DataLocality
+	if _, ok := changed["dataLocality"]; ok {
+		dataLocality = parsed.DataLocality
+	}
+	if dataLocality == string(longhorn.DataLocalityStrictLocal) && numberOfReplicas != 1 {
+		return fmt.Errorf("numberOfReplicas must be 1 when dataLocality is %v", longhorn.DataLocalityStrictLocal)
+	}
+
+	_, depthChanged := changed["ublkQueueDepth"]
+	_, queuesChanged := changed["ublkNumberOfQueue"]
+	if depthChanged || queuesChanged {
+		if !types.IsDataEngineV2(longhorn.DataEngineType(volume.DataEngine)) || volume.Frontend != string(longhorn.VolumeFrontendUblk) {
+			return fmt.Errorf("ublk parameters require a %v volume with the %v frontend", longhorn.DataEngineTypeV2, longhorn.VolumeFrontendUblk)
+		}
+		// Same rules as validateUblkQueueDepth/validateUblkNumberOfQueue in the volume webhook.
+		if depthChanged && parsed.UblkQueueDepth != 0 && parsed.UblkQueueDepth < 32 {
+			return fmt.Errorf("ublkQueueDepth must be 0 (unspecified) or at least 32, got %d", parsed.UblkQueueDepth)
+		}
+		if queuesChanged && parsed.UblkNumberOfQueue != 0 && parsed.UblkNumberOfQueue < 1 {
+			return fmt.Errorf("ublkNumberOfQueue must be 0 (unspecified) or at least 1, got %d", parsed.UblkNumberOfQueue)
+		}
+	}
+
+	// getVolumeOptions validates this against a default data engine, so check
+	// it again against the volume's real one.
+	if _, ok := changed["unmapMarkSnapChainRemoved"]; ok {
+		if err := types.ValidateUnmapMarkSnapChainRemoved(longhorn.DataEngineType(volume.DataEngine), longhorn.UnmapMarkSnapChainRemoved(parsed.UnmapMarkSnapChainRemoved)); err != nil {
+			return errors.Wrap(err, "invalid unmapMarkSnapChainRemoved")
+		}
+	}
+	return nil
+}
+
+// volumeModificationOrder returns the changed keys in an order where every
+// intermediate state passes the volume webhook.
+func volumeModificationOrder(volume *longhornclient.Volume, changed map[string]string) []string {
+	order := slices.Sorted(maps.Keys(changed))
+
+	newLocality, localityChanged := changed["dataLocality"]
+	_, replicasChanged := changed["numberOfReplicas"]
+	if !localityChanged || !replicasChanged {
+		return order
+	}
+
+	strictLocal := string(longhorn.DataLocalityStrictLocal)
+	first := ""
+	switch {
+	case newLocality == strictLocal:
+		first = "numberOfReplicas" // go down to 1 replica, then switch to strict-local
+	case volume.DataLocality == strictLocal:
+		first = "dataLocality" // leave strict-local, then change the replica count
+	default:
+		return order
+	}
+	order = slices.DeleteFunc(order, func(k string) bool { return k == first })
+	return append([]string{first}, order...)
 }
 
 // checkVolumeTopologyParameters rejects explicitly contradictory volume
